@@ -802,7 +802,8 @@ function act2(a,d,el){const c=cur();
   case 'clearflags':P.flag={};save();render();break;
   case 'sendbk':{const nm=bkName(),fd=today().split('-').reverse().join('/');
     shareBackup(nm,bkJSON(),'Respaldo Mi Inglés '+fd,'Respaldo de Mi Inglés del '+fd+'. Para restaurarlo: Panel para papá → 💾 Respaldo → 📂 Importar.')
-      .then(r=>toast(r==='shared'?'Elige Gmail y envíatelo ✔':r==='cancel'?'No se envió.':'Se guardó en Descargas.'));break;}
+      .then(r=>{if(r.startsWith('error'))alert('No se pudo compartir ('+r.slice(7)+'). Usa «Guardar archivo» y mándame una foto de este mensaje.');
+        else toast(r==='shared'?'Elige Gmail y envíatelo ✔':r==='cancel'?'No se envió.':'Este navegador no deja compartir archivos: se guardó en Descargas.',4000);});break;}
   case 'export':{downloadBackup(bkName(),bkJSON());toast('Archivo guardado en Descargas.');break;}
   default:return act3?act3(a,d,el):null;
  }}
@@ -811,18 +812,17 @@ document.addEventListener('change',e=>{if(e.target.id!=='impf')return;const f=e.
 var act3=null;
 
 /* Respaldo: el menú Compartir de Android abre Gmail con el archivo adjunto.
-   Chrome no deja compartir archivos .json, así que si lo rechaza va como .json.txt (adentro sigue siendo JSON). */
+   Chrome solo deja compartir algunos tipos (.txt sí, .json no) y lo rechaza recién al compartir,
+   así que el archivo va como .json.txt (adentro es el mismo JSON). */
 function bkJSON(){return JSON.stringify({app:'mi-ingles',v:2,fecha:new Date().toISOString(),P,CFG});}
 function bkName(){const d=new Date();return 'mi-ingles-progreso-'+today()+'-'+String(d.getHours()).padStart(2,'0')+String(d.getMinutes()).padStart(2,'0');}
 function downloadBackup(name,json){const u=URL.createObjectURL(new Blob([json],{type:'application/json'})),aa=document.createElement('a');
   aa.href=u;aa.download=name+'.json';document.body.appendChild(aa);aa.click();aa.remove();setTimeout(()=>URL.revokeObjectURL(u),3000);}
 function shareBackup(name,json,title,text){
-  const tries=[[name+'.json','application/json'],[name+'.json.txt','text/plain']];
-  if(navigator.share&&navigator.canShare&&typeof File==='function'){
-    for(const t of tries){const data={files:[new File([json],t[0],{type:t[1]})],title,text};let ok=false;try{ok=navigator.canShare(data);}catch(e){}
-      if(ok)return navigator.share(data).then(()=>'shared',e=>{if(e&&e.name==='AbortError')return 'cancel';downloadBackup(name,json);return 'saved';});}
-  }
-  downloadBackup(name,json);return Promise.resolve('saved');}
+  if(!navigator.share||typeof File!=='function'){downloadBackup(name,json);return Promise.resolve('saved');}
+  const data={files:[new File([json],name+'.json.txt',{type:'text/plain'})],title,text};
+  if(navigator.canShare){let ok=false;try{ok=navigator.canShare(data);}catch(e){}if(!ok){downloadBackup(name,json);return Promise.resolve('saved');}}
+  return navigator.share(data).then(()=>'shared',e=>(e&&e.name==='AbortError')?'cancel':'error: '+((e&&(e.name+' '+(e.message||'')).trim())||'desconocido'));}
 
 /* ================= DICCIONARIO DE ESPAÑOL ================= */
 var ESD=null,ESI=null,ESLOAD=null;
