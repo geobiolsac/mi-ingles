@@ -232,31 +232,83 @@ function judgeWord(target,alts){const t=norm(clean(target));let best=0,heard=alt
     if(n===t||(num!==undefined&&n===String(num)))s=1;else if(n.includes(t))s=.95;else s=1-lev(n,t)/Math.max(n.length,t.length);
     if(s>best){best=s;heard=a;}}
   return {ok:true,score:best,heard,level:best>=.85?'good':best>=.6?'mid':'bad'};}
-function judgeSentence(target,alts){const tw=deacc(clean(target)).split(/\s+/).map(w=>w.replace(/[^a-z0-9']/g,'')).filter(Boolean);
+const sentW=s=>deacc(clean(s)).split(/[\s\-–—]+/).map(w=>w.replace(/[^a-z0-9]/g,'')).filter(Boolean);
+function judgeSentence(target,alts,pool){const tw=sentW(target),extra=pool&&pool.length?sentW(pool.join(' ')):[];
   let best=0,heard=alts[0]||'';
-  for(const a of alts){const aw=deacc(a).split(/\s+/).map(w=>w.replace(/[^a-z0-9']/g,''));let hit=0;
-    tw.forEach(w=>{if(aw.some(x=>x===w||(w.length>3&&lev(x,w)<=1)))hit++;});const s=hit/tw.length;if(s>best){best=s;heard=a;}}
+  for(const a of alts){const aw=sentW(a).concat(extra);let hit=0;
+    tw.forEach(w=>{const num=NUMS[w];if(aw.some(x=>x===w||(num!==undefined&&x===String(num))||(w.length>3&&lev(x,w)<=1)))hit++;});
+    const s=tw.length?hit/tw.length:0;if(s>best){best=s;heard=a;}}
   return {ok:true,score:best,heard,level:best>=.8?'good':best>=.55?'mid':'bad'};}
 const MIC_ERR={'not-allowed':'El micrófono no tiene permiso. Si el archivo se abrió directo en la tablet, Chrome puede bloquearlo.',
  'service-not-allowed':'Chrome no permite el micrófono aquí (necesita abrirse desde una dirección https).',
  'network':'El micrófono necesita internet para funcionar.','no-speech':'No te escuché. Acércate y habla un poco más fuerte.',
  'audio-capture':'No encuentro el micrófono de la tablet.','aborted':'Se canceló la escucha.','nosr':'Este navegador no tiene reconocimiento de voz.'};
 let REC=null;
-function listen(target,sentence,cb){if(!SR){cb({ok:false,err:'nosr'});return;}
-  if(REC){try{REC.abort()}catch(e){}}const r=new SR();REC=r;let done=false;
+function stopListen(silent){if(REC){const c=REC;REC=null;c.abort(silent);}}
+function listen(target,sentence,cb,onPartial){if(!SR){cb({ok:false,err:'nosr'});return;}
+  stopListen(false);try{stopKaraoke();if('speechSynthesis' in window)speechSynthesis.cancel();}catch(e){}
+  if(sentence)listenSentence(target,cb,onPartial);else listenWord(target,cb);}
+/* palabra suelta: igual que antes, se cierra con el primer resultado */
+function listenWord(target,cb){const r=new SR();let done=false;
+  const ctl={abort(silent){if(done)return;if(silent)done=true;try{r.abort()}catch(e){}},finish(){try{r.stop()}catch(e){}}};REC=ctl;
   r.lang=CFG.accent==='US'?'en-US':'en-GB';r.interimResults=false;r.maxAlternatives=5;
-  r.onresult=e=>{if(done)return;done=true;const alts=[...e.results[0]].map(a=>a.transcript);cb(sentence?judgeSentence(target,alts):judgeWord(target,alts));};
-  r.onerror=e=>{if(done)return;done=true;cb({ok:false,err:e.error});};
-  r.onend=()=>{if(done)return;done=true;cb({ok:false,err:'no-speech'});};
-  try{stopKaraoke();if('speechSynthesis' in window)speechSynthesis.cancel();r.start();}catch(e){done=true;cb({ok:false,err:'aborted'});}}
+  const end=res=>{if(done)return;done=true;if(REC===ctl)REC=null;cb(res);};
+  r.onresult=e=>end(judgeWord(target,[...e.results[0]].map(a=>a.transcript)));
+  r.onerror=e=>end({ok:false,err:e.error});
+  r.onend=()=>end({ok:false,err:'no-speech'});
+  try{r.start();}catch(e){end({ok:false,err:'aborted'});}}
+/* oraciones y párrafos: escucha seguida, junta todo lo que oye aunque haya pausas
+   en comas y puntos, y si el motor se cierra en una pausa lo vuelve a abrir.
+   Termina cuando el niño toca otra vez el botón, cuando ya dijo todas las palabras
+   o tras unos segundos de silencio. */
+const MIC_SIL=3000,MIC_START=8000,MIC_MAX=45000;
+function addSeg(list,s){s=String(s||'').trim();if(!s)return;const n=s.toLowerCase(),i=list.length-1,last=i>=0?list[i].toLowerCase():'';
+  if(last&&n.startsWith(last)){list[i]=s;return;}if(last&&(last.startsWith(n)||last.endsWith(n)))return;list.push(s);}
+function listenSentence(target,cb,onPartial){
+  const tw=sentW(target),t0=Date.now();
+  let done=false,finishing=false,active=false,r=null,segs=[],pool=[],sf=[],sp=[],interim='',heardAny=false,fatal=null,tSil=null,tFin=null,tMax=null,quick=0,sStart=0;
+  const fullText=()=>{const l=segs.slice();sf.forEach(x=>addSeg(l,x));return l.join(' ');};
+  const cleanup=()=>{clearTimeout(tSil);clearTimeout(tFin);clearTimeout(tMax);if(REC===ctl)REC=null;};
+  const judge=()=>{if(done)return;done=true;cleanup();sf.forEach(x=>addSeg(segs,x));pool=pool.concat(sp);sf=[];sp=[];
+    let heard=segs.join(' ');if(interim.trim()&&!sentW(heard).join(' ').endsWith(sentW(interim).join(' ')))heard=(heard+' '+interim).trim();
+    if(!heard){cb({ok:false,err:fatal||'no-speech'});return;}
+    cb(judgeSentence(target,[heard],pool));};
+  const finish=()=>{if(done||finishing)return;finishing=true;clearTimeout(tSil);
+    if(!active){judge();return;}try{r.stop()}catch(e){judge();return;}tFin=setTimeout(judge,1800);};
+  const arm=()=>{clearTimeout(tSil);tSil=setTimeout(finish,heardAny?MIC_SIL:MIC_START);};
+  const ctl={abort(silent){if(done)return;done=true;cleanup();try{r&&r.abort()}catch(e){}if(!silent)cb({ok:false,err:'aborted'});},finish};REC=ctl;
+  const start=()=>{if(done)return;r=new SR();r.lang=CFG.accent==='US'?'en-US':'en-GB';r.continuous=true;r.interimResults=true;r.maxAlternatives=3;
+    sf=[];sp=[];interim='';sStart=Date.now();
+    r.onspeechstart=()=>{heardAny=true;arm();};
+    r.onresult=e=>{if(done)return;sf=[];sp=[];let it='';
+      for(let i=0;i<e.results.length;i++){const res=e.results[i];
+        if(res.isFinal){addSeg(sf,res[0].transcript);for(let j=1;j<res.length;j++)sp.push(res[j].transcript);}
+        else it+=' '+res[0].transcript;}
+      interim=it.trim();const txt=(fullText()+' '+interim).trim();if(txt)heardAny=true;
+      if(onPartial&&txt)onPartial(txt);
+      const aw=sentW(txt+' '+sp.join(' ')+' '+pool.join(' '));
+      if(tw.length&&tw.every(w=>{const num=NUMS[w];return aw.some(x=>x===w||(num!==undefined&&x===String(num))||(w.length>3&&lev(x,w)<=1));})){finish();return;}
+      arm();};
+    r.onerror=e=>{if(e.error==='no-speech'||e.error==='aborted')return;fatal=e.error;};
+    r.onend=()=>{active=false;if(done)return;sf.forEach(x=>addSeg(segs,x));pool=pool.concat(sp);sf=[];sp=[];
+      if(interim){addSeg(segs,interim);interim='';}
+      if(finishing||fatal){judge();return;}
+      if(Date.now()-t0>MIC_MAX){judge();return;}
+      if(Date.now()-sStart<400&&!heardAny){if(++quick>4){judge();return;}}
+      setTimeout(start,60);};
+    try{r.start();active=true;}catch(e){fatal=fatal||'aborted';judge();}};
+  arm();tMax=setTimeout(finish,MIC_MAX);start();}
 function micFeedback(res,key){if(!res.ok)return {cls:'bad',txt:MIC_ERR[res.err]||('Error de micrófono: '+res.err)};
   if(res.level==='good'){if(key){P.said[key]=1;save();}return {cls:'good',txt:'¡Muy bien! 🎉 Escuché: «'+res.heard+'»'};}
   if(res.level==='mid')return {cls:'mid',txt:'¡Casi! Escuché: «'+res.heard+'». Inténtalo otra vez.'};
   return {cls:'bad',txt:'Escuché: «'+res.heard+'». Escucha 🔊 y repite.'};}
 function micButton(btn,fbEl,target,sentence,key,label,after){
-  btn.classList.add('listening');btn.textContent='👂 Escuchando…';fbEl.className='fb';fbEl.textContent='';
+  if(REC&&REC.btn===btn&&btn.classList.contains('listening')){REC.finish();return;}
+  btn.classList.add('listening');btn.textContent=sentence?'✋ Ya terminé':'👂 Escuchando…';fbEl.className='fb';
+  fbEl.textContent=sentence?'👂 Te escucho. Lee tranquilo, con sus pausas.':'';
   listen(target,sentence,res=>{btn.classList.remove('listening');btn.textContent=label;const f=micFeedback(res,key);
-    fbEl.className='fb '+f.cls;fbEl.textContent=f.txt;if(after)after(res);});}
+    fbEl.className='fb '+f.cls;fbEl.textContent=f.txt;if(after)after(res);},sentence?t=>{fbEl.className='fb';fbEl.textContent='👂 '+t;}:null);
+  if(REC)REC.btn=btn;}
 
 /* ================= navegación (con botón atrás de Android) ================= */
 let stack=[{s:'home'}];
@@ -267,7 +319,7 @@ let MH=false,SKIP=0,PENDING=null;
 window.addEventListener('popstate',()=>{if(SKIP>0){SKIP--;return;}if($('#modal').classList.contains('on')){MH=false;closeModal();if(PENDING){const f=PENDING;PENDING=null;f();}return;}if(stack.length>1){stack.pop();render();}});
 
 /* ================= pantallas ================= */
-function render(){stopKaraoke();if('speechSynthesis' in window)speechSynthesis.cancel();
+function render(){stopListen(true);stopKaraoke();if('speechSynthesis' in window)speechSynthesis.cancel();
   const c=cur(),app=$('#app');$('#back').classList.toggle('hidden',stack.length<=1);closeModal(true);
   const V={juegos:juegosV,gcat:gcatV,memo:memoV,sopa:sopaV,starters:startersV,hard:hardV,papa:papaV,home:homeV,l1:l1V,phlist:phListV,units:unitsV,set:setV,l2:l2V,l3:l3V,gram:gramV,l4:l4V,story:storyV,dict:dictV,reto:retoV};
   app.innerHTML=(V[c.s]||homeV)(c);$('#title').textContent=c.title||'Mi Inglés ⭐';
